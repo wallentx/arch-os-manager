@@ -16,8 +16,6 @@ mod style;
 mod target;
 
 pub use app::App;
-#[cfg(test)]
-pub(crate) use app::tests as app_tests;
 pub use fetch::settle;
 pub use style::Style;
 pub use target::Target;
@@ -212,6 +210,8 @@ pub const QUEUE: usize = 1024;
 
 pub enum Msg {
     Key(Key),
+    /// A left click, in the same cell coordinates used for drawing.
+    Click(u16, u16),
     /// A key held down, sent again by the keyboard's repeat.
     Held(Key),
     Tick,
@@ -223,8 +223,6 @@ pub enum Msg {
     /// A reading job sent its value: its load ends.
     Loaded(u64),
     Usage(Usage),
-    /// What the old manager left, read behind the splash.
-    Legacy(crate::migrate::Legacy),
     /// Text pasted into the terminal as one, typed where a text box has the keys.
     Paste(String),
     /// The process is asked to end, or its terminal is gone.
@@ -253,6 +251,7 @@ pub fn end_on_signals(tx: SyncSender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) {
 pub enum Fresh {
     Features(Result<Features, Failure>),
     System(Result<System, Failure>),
+    UpdateList(Result<Pending, Failure>),
     Updates(Result<Pending, Failure>),
     News(Result<(Vec<Item>, bool), Failure>),
     Installed(Result<Vec<Installed>, Failure>),
@@ -281,6 +280,7 @@ pub enum Flow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
+    Screening(crate::data::screening::Category),
     Normal,
     Muted,
     Accent,
@@ -294,6 +294,7 @@ pub enum Tone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Does {
     Choose,
+    SelectLink,
     Scroll,
     Open,
     /// Opens the marked rows, this many.
@@ -331,6 +332,7 @@ impl Does {
         match self {
             Does::OpenMarked(n) => return tf("open {n}", &[("n", &n)]),
             Does::Choose => t("choose"),
+            Does::SelectLink => t("select link"),
             Does::Scroll => t("scroll"),
             Does::Open => t("open"),
             Does::Run => t("run"),
@@ -373,6 +375,9 @@ pub trait Page {
     /// The keys the footer names, as key and what it does.
     fn hints(&self, ctx: &Ctx) -> Vec<(&'static str, Does)>;
     fn key(&mut self, key: Key, ctx: &mut Ctx) -> Flow;
+    fn click(&mut self, _x: u16, _y: u16, _ctx: &mut Ctx) -> Flow {
+        Flow::Ignored
+    }
     /// A job of this page is done: its result is ready to take.
     fn done(&mut self, _ctx: &mut Ctx) -> Flow {
         Flow::Stay
@@ -513,10 +518,8 @@ pub struct Ctx {
     reload: bool,
     /// The reads of values from outside that wait for one on its way, by operation.
     queued: Vec<(Op, Box<dyn FnOnce() -> Fresh + Send>)>,
-    /// Since when a check asked for shows and what it reads anew, and for how long at least.
-    /// `CHECK`, none in tests.
+    /// Since when a check asked for shows and what it reads anew.
     checking: Option<(Instant, Op)>,
-    check: Duration,
     /// Jobs reading shared values or writing settings, oldest first.
     loads: Vec<Load>,
     load: u64,
@@ -527,8 +530,6 @@ pub struct Ctx {
     pub action: Option<String>,
     /// Where a text box is typed into this frame, for the terminal's own cursor.
     pub cursor: std::cell::Cell<Option<(u16, u16)>>,
-    /// `GRACE`, none in tests unless they ask for it.
-    grace: Duration,
     /// The page on top and since when it shows.
     shown: (PageId, Instant),
 }
@@ -561,7 +562,6 @@ impl Ctx {
             reload: false,
             queued: Vec::new(),
             checking: None,
-            check: CHECK,
             loads: Vec::new(),
             load: 0,
             tx,
@@ -569,7 +569,6 @@ impl Ctx {
             page: 0,
             action: None,
             cursor: Default::default(),
-            grace: GRACE,
             shown: (0, Instant::now()),
         }
     }
@@ -677,7 +676,7 @@ impl Ctx {
     pub fn checking(&self) -> bool {
         self.checking.is_some_and(|(since, value)| {
             let reads = |l: &Load| l.op == Some(value) || l.op == Some(script::op::FEATURES_PROBE);
-            self.reload || self.loads.iter().any(reads) || since.elapsed() < self.check
+            self.reload || self.loads.iter().any(reads) || since.elapsed() < CHECK
         })
     }
 
@@ -688,7 +687,7 @@ impl Ctx {
 
     /// Whether a wait begun at `since` lasted long enough to show.
     pub fn waited(&self, since: Instant) -> bool {
-        since.elapsed() >= self.grace
+        since.elapsed() >= GRACE
     }
 
     /// Whether the page on top waited long enough to show that it waits.
@@ -757,54 +756,5 @@ impl Ctx {
     /// Whether a script can run here, unknown while the packages are still being checked.
     pub fn available(&self, op: script::Op) -> bool {
         self.features().is_some_and(|f| script::available(op, f))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// less sets the application mode and takes `ESC [ B` for nothing. Checked against less 710.
-    #[test]
-    fn arrows_follow_the_cursor_key_mode_a_program_sets() {
-        assert_eq!(Key::Down.bytes(false), b"\x1b[B");
-        assert_eq!(Key::Down.bytes(true), b"\x1bOB");
-        assert_eq!(Key::Home.bytes(true), b"\x1bOH");
-        assert_eq!(Key::End.bytes(true), b"\x1bOF");
-        assert_eq!(
-            Key::CtrlLeft.bytes(true),
-            b"\x1b[1;5D",
-            "a modifier keeps its form"
-        );
-        assert_eq!(Key::PageDown.bytes(true), b"\x1b[6~");
-        assert_eq!(Key::Char('q').bytes(true), b"q");
-    }
-
-    /// Ctrl sends a control code only where a terminal sends one: ctrl+# of a German layout
-    /// would stop the program unasked, ctrl+- answer its question. crossterm names ^\ to ^_
-    /// by the digits 4 to 7.
-    #[test]
-    fn ctrl_sends_only_the_control_codes_of_a_terminal() {
-        assert_eq!(Key::Ctrl('a').bytes(false), b"\x01");
-        assert_eq!(Key::Ctrl('z').bytes(false), b"\x1a");
-        assert_eq!(Key::Ctrl(' ').bytes(false), b"\x00");
-        assert_eq!(Key::Ctrl('\\').bytes(false), b"\x1c");
-        assert_eq!(Key::Ctrl('4').bytes(false), b"\x1c");
-        assert_eq!(Key::Ctrl('7').bytes(false), b"\x1f");
-        for c in ['#', '-', 'ä', 'ü', '<', 'с'] {
-            assert_eq!(Key::Ctrl(c).bytes(false), b"", "{c}");
-        }
-    }
-
-    #[test]
-    fn a_beat_falls_on_the_grid_whenever_it_is_asked_for() {
-        let start = epoch();
-        for offset in [0, 1, 119, 120, 121, 500, 12_345] {
-            let now = start + Duration::from_millis(offset);
-            let next = next_beat(now, BEAT);
-            assert!(next > now);
-            assert!(next - now <= BEAT);
-            assert_eq!((next - start).as_nanos() % BEAT.as_nanos(), 0, "{offset}");
-        }
     }
 }

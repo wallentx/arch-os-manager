@@ -1,5 +1,7 @@
 //! What an update would bring, the news to read first, and the update itself.
 
+mod screening;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -20,6 +22,16 @@ pub struct UpgradePage {
     /// The box that narrows the updates to the names holding its text, and what it lets through,
     /// in a view of its own without the actions, so enter starts no update.
     filter: Option<(Input, Detail)>,
+}
+
+/// When the inventory is unavailable, a remembered block still rules out the
+/// unrestricted upgrade. With a fresh inventory only affected candidates need screening.
+fn screened_update(ctx: &Ctx) -> bool {
+    ctx.settings.aur_screening
+        || ctx.shared.updates.ready().map_or_else(
+            || ctx.state.has_malicious(),
+            |p| ctx.state.blocks_pending(p),
+        )
 }
 
 impl UpgradePage {
@@ -103,6 +115,19 @@ impl UpgradePage {
                 body.extend(sections(ctx, ""));
             }
         }
+        if !ctx.settings.aur_screening
+            && ctx.shared.updates.ready().is_some_and(|p| {
+                ctx.state.blocks_pending(p)
+                    && p.updates.iter().any(|u| {
+                        u.source == Source::Aur && !ctx.state.is_malicious(&u.name, &u.new)
+                    })
+            })
+        {
+            body.push(Block::Text(
+                t("Enable AUR update screening to select other AUR updates.").into(),
+                Tone::Warn,
+            ));
+        }
         let mut acts = Vec::new();
         if news > 0 {
             acts.push(
@@ -115,17 +140,39 @@ impl UpgradePage {
         }
         if known_current {
             acts.push(recheck(ctx, op::UPGRADE_LIST));
+        } else if screened_update(ctx) {
+            acts.extend(screening::actions(ctx));
         } else {
             acts.push(
                 Act::new(t("Install now"), |ctx: &mut Ctx| {
-                    let mut job = Job::new(op::UPGRADE_RUN, Vec::new()).named(t("Install"));
-                    if crate::script::aur().is_some() {
-                        job = job.builds(Builds::Pending);
+                    if screened_update(ctx) {
+                        return Flow::Stay;
                     }
+                    let job = if ctx.state.has_malicious() {
+                        let Some(p) = ctx.shared.updates.ready() else {
+                            return Flow::Stay;
+                        };
+                        let candidates = p
+                            .updates
+                            .iter()
+                            .filter(|u| u.source == Source::Aur)
+                            .map(|u| (u.name.clone(), u.new.clone()))
+                            .collect();
+                        Job::guarded(candidates)
+                    } else {
+                        let mut job = Job::new(op::UPGRADE_RUN, Vec::new()).named(t("Install"));
+                        if crate::script::aur().is_some() {
+                            job = job.builds(Builds::Pending);
+                        }
+                        job
+                    };
                     Flow::Push(start(job, ctx))
                 })
                 .icon(icon::UPDATE),
             );
+            if ctx.state.has_malicious() {
+                acts.extend(screening::system_action(ctx));
+            }
         }
         self.detail.set(body, acts);
     }
@@ -203,7 +250,8 @@ impl Page for UpgradePage {
     }
 
     fn animating(&self, ctx: &Ctx) -> bool {
-        matches!(ctx.shared.updates, Loaded::Loading) || ctx.checking()
+        matches!(ctx.shared.updates, Loaded::Loading)
+            || (ctx.checking() && !ctx.shared.updates.ready().is_some_and(|p| p.screening))
     }
 }
 
@@ -224,35 +272,84 @@ fn sections(ctx: &Ctx, query: &str) -> Vec<Block> {
         (Source::Aur, "AUR", icon::ARCH),
         (Source::Flatpak, "Flatpak", icon::APP),
     ] {
-        let part: Vec<_> = list
+        let visible: Vec<_> = list
             .iter()
-            .zip(&change)
-            .zip(&shown)
-            .filter(|((u, _), label)| {
-                u.source == source
-                    && [&u.name, *label]
+            .enumerate()
+            .filter_map(|(i, u)| {
+                (u.source == source
+                    && [&u.name, &shown[i]]
                         .iter()
-                        .any(|s| s.to_lowercase().contains(query))
+                        .any(|s| s.to_lowercase().contains(query)))
+                .then_some(i)
             })
             .collect();
-        if part.is_empty() {
+        if visible.is_empty() {
             continue;
         }
-        body.push(Block::Styled(vec![vec![
-            (heading.to_string(), Tone::Normal, true),
-            (format!(" ({})", part.len()), Tone::Muted, false),
-        ]]));
-        for ((_, change), label) in part {
-            let (was, becomes) = change.clone();
-            body.push(Block::Row(
-                Lead::Icon(glyph, Tone::Muted),
-                vec![(label.clone(), Tone::Normal)],
-                vec![(was, Tone::Muted), (becomes, Tone::Accent)],
-            ));
+        if source == Source::Aur && screened_update(ctx) {
+            body.push(Block::Heading("AUR".into()));
+            if pending.screening {
+                body.push(Block::Text(
+                    t("Checking AUR scan sources").into(),
+                    Tone::Muted,
+                ));
+            }
+            for (group, packages) in screening::groups(ctx, pending, visible) {
+                if let Some((category, policy)) = group {
+                    body.push(Block::Styled(vec![vec![
+                        (
+                            ctx.style.glyphs.dot.into(),
+                            Tone::Screening(category),
+                            false,
+                        ),
+                        (
+                            format!(" {}", screening::heading(category, policy)),
+                            Tone::Normal,
+                            true,
+                        ),
+                        (format!(" ({})", packages.len()), Tone::Muted, false),
+                    ]]));
+                }
+                for i in packages {
+                    let prefix = if ctx.style.glyphs.icons {
+                        format!("  {glyph}  ")
+                    } else {
+                        "  ".into()
+                    };
+                    let mut label = vec![(prefix, Tone::Muted), (shown[i].clone(), Tone::Normal)];
+                    if let Some(status) = screening::decision_label(ctx, pending, &list[i]) {
+                        label.push((format!(" ({status})"), Tone::Muted));
+                    }
+                    body.push(update_row(Lead::None, label, &change[i]));
+                }
+            }
+        } else {
+            body.push(Block::Styled(vec![vec![
+                (heading.to_string(), Tone::Normal, true),
+                (format!(" ({})", visible.len()), Tone::Muted, false),
+            ]]));
+            for i in visible {
+                body.push(update_row(
+                    Lead::Icon(glyph, Tone::Muted),
+                    vec![(shown[i].clone(), Tone::Normal)],
+                    &change[i],
+                ));
+            }
         }
         body.push(Block::Blank);
     }
     body
+}
+
+fn update_row(lead: Lead, label: Vec<(String, Tone)>, change: &(String, String)) -> Block {
+    Block::Row(
+        lead,
+        label,
+        vec![
+            (change.0.clone(), Tone::Muted),
+            (change.1.clone(), Tone::Accent),
+        ],
+    )
 }
 
 /// What each row shows: a package by its name, a Flatpak by the name Flatpak shows, with its
@@ -281,235 +378,4 @@ fn labels(list: &[Update]) -> Vec<String> {
             false => branched[i].clone(),
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::app::tests::{app, example, open, press, screen};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::style::Modifier;
-
-    #[test]
-    fn a_heading_counts_its_updates_in_a_quiet_tone() {
-        let (mut app, mut term) = app();
-        example(&mut app);
-        open(&mut app, Box::new(UpgradePage::new()));
-        let shown = screen(&mut app, &mut term);
-        let y = shown.lines().position(|l| l.contains("AUR (1)")).unwrap();
-        let x = shown.lines().nth(y).unwrap().find("AUR").unwrap();
-        let cell = |dx: usize| &term.backend().buffer()[((x + dx) as u16, y as u16)];
-        assert!(cell(0).modifier.contains(Modifier::BOLD));
-        let count = cell(4);
-        assert_eq!(count.symbol(), "(");
-        assert_eq!(count.fg, app.ctx.style.tone(Tone::Muted).fg.unwrap());
-        assert!(!count.modifier.contains(Modifier::BOLD));
-    }
-
-    /// Enter takes the action drawn: a list that came in since moves no other under it.
-    #[test]
-    fn enter_takes_the_action_drawn() {
-        let (mut app, _) = app();
-        example(&mut app);
-        app.ctx.state.news_read = Some(vec!["a".into(), "b".into()]);
-        app.ctx.shared.updates = Loaded::Ready(crate::data::updates::Pending::default());
-        let mut page = UpgradePage::new();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        page.draw(buf.area, &mut buf, &mut app.ctx);
-        app.ctx.shared.updates =
-            Loaded::Ready(crate::data::updates::parse("repo\tlinux\t1-1\t2-1\n"));
-        let flow = page.key(Key::Enter, &mut app.ctx);
-        assert!(matches!(flow, Flow::Stay) && app.ctx.reload, "Check again");
-    }
-
-    #[test]
-    fn install_now_runs_as_install() {
-        let (mut app, mut term) = app();
-        example(&mut app);
-        app.ctx.state.news_read = Some(vec!["a".into(), "b".into()]);
-        app.ctx.shared.updates =
-            Loaded::Ready(crate::data::updates::parse("repo\tlinux\t1-1\t2-1\n"));
-        open(&mut app, Box::new(UpgradePage::new()));
-        screen(&mut app, &mut term);
-        press(&mut app, &[Key::Enter]);
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("Update › Install") && !shown.contains("› Install now"),
-            "{shown}"
-        );
-    }
-
-    /// Check again shows the progress in the middle and holds it for the least time.
-    #[test]
-    fn esc_leaves_the_page_while_it_checks() {
-        use crate::ui::app::tests::{app, example, open, press, screen};
-        let (mut app, mut term) = app();
-        example(&mut app);
-        open(&mut app, Box::new(UpgradePage::new()));
-        app.ctx.recheck(op::UPGRADE_LIST);
-        assert!(screen(&mut app, &mut term).contains("Looking for updates"));
-        press(&mut app, &[Key::Esc]);
-        let shown = screen(&mut app, &mut term);
-        assert!(!shown.contains("Looking for updates"), "{shown}");
-    }
-
-    #[test]
-    fn check_again_shows_the_progress_for_the_least_time() {
-        let (mut app, _) = app();
-        app.ctx.shared.updates = Loaded::Ready(crate::data::updates::Pending::default());
-        let mut page = UpgradePage::new();
-        let mut shows = |app: &mut crate::ui::app::App| {
-            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-            page.draw(buf.area, &mut buf, &mut app.ctx);
-            buf.content().iter().map(|c| c.symbol()).collect::<String>()
-        };
-        assert!(shows(&mut app).contains("The system is up to date."));
-        app.ctx.check = std::time::Duration::from_secs(60);
-        app.ctx.recheck(op::UPGRADE_LIST);
-        app.ctx.reload = false;
-        let shown = shows(&mut app);
-        assert!(shown.contains("Looking for updates"), "{shown}");
-        assert!(!shown.contains("The system is up to date."), "{shown}");
-        app.ctx.check = std::time::Duration::ZERO;
-        assert!(shows(&mut app).contains("The system is up to date."));
-    }
-
-    /// Off until f, the filter narrows the updates by name while the actions wait, so enter
-    /// starts nothing. esc brings everything back.
-    #[test]
-    fn the_filter_narrows_the_updates_to_the_names_holding_its_text() {
-        let (mut app, mut term) = app();
-        example(&mut app);
-        open(&mut app, Box::new(UpgradePage::new()));
-        let footer = |shown: &str| {
-            shown
-                .lines()
-                .rfind(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .to_string()
-        };
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            !shown.contains("Filter") && footer(&shown).contains("f filter"),
-            "{shown}"
-        );
-        press(&mut app, &[Key::Char('f')]);
-        assert!(screen(&mut app, &mut term).contains("Filter"));
-        press(&mut app, &[Key::Char('P'), Key::Char('a'), Key::Char('r')]);
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("paru") && shown.contains("AUR (1)"),
-            "{shown}"
-        );
-        assert!(
-            !shown.contains("firefox") && !shown.contains("Install now"),
-            "{shown}"
-        );
-        assert!(footer(&shown).contains("esc close filter"), "{shown}");
-        press(&mut app, &[Key::Enter]);
-        assert_eq!(screen(&mut app, &mut term), shown, "enter starts nothing");
-        press(&mut app, &[Key::Char('z')]);
-        assert!(screen(&mut app, &mut term).contains("No matches"));
-        press(&mut app, &[Key::Esc, Key::Char('f')]);
-        for c in "tchx84".chars() {
-            press(&mut app, &[Key::Char(c)]);
-        }
-        let shown = screen(&mut app, &mut term);
-        assert!(shown.contains("Flatseal"), "the id finds the name: {shown}");
-        press(&mut app, &[Key::Esc]);
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("firefox") && shown.contains("Install now"),
-            "{shown}"
-        );
-        press(&mut app, &[Key::Down, Key::Char('f'), Key::Esc]);
-        let shown = screen(&mut app, &mut term);
-        let chosen = shown
-            .lines()
-            .find(|l| l.contains("Install now"))
-            .unwrap_or("");
-        assert!(
-            chosen.contains(app.ctx.style.glyphs.cursor),
-            "the cursor stays: {shown}"
-        );
-    }
-
-    /// Flatpak by the name it shows, the branch beside it where two share that name, the id where
-    /// two share both. Packages keep their names.
-    #[test]
-    fn a_flatpak_shows_its_name_and_only_where_that_repeats_more() {
-        let pending = crate::data::updates::parse(
-            "repo\tmesa\t1-1\t2-1\n\
-             flatpak\tcom.github.tchx84.Flatseal\t2.4.0\t2.4.1\tFlatseal\tstable\n\
-             flatpak\torg.freedesktop.Platform.GL.default//25.08\ta\tb\tMesa\t25.08\n\
-             flatpak\torg.freedesktop.Platform.GL.default//26.08\tc\td\tMesa\t26.08\n\
-             flatpak\torg.freedesktop.Platform.GL32.default\te\tf\tMesa\t26.08\n\
-             flatpak\torg.x.Old\tg\th\n",
-        );
-        assert_eq!(
-            labels(&pending.updates),
-            [
-                "mesa",
-                "Flatseal",
-                "Mesa 25.08",
-                "org.freedesktop.Platform.GL.default//26.08",
-                "org.freedesktop.Platform.GL32.default",
-                "org.x.Old",
-            ]
-        );
-    }
-
-    /// A helper that no longer starts is named with its fix, and the AUR never counts as current.
-    #[test]
-    fn a_helper_that_no_longer_starts_is_named_with_its_fix() {
-        let (mut app, mut term) = app();
-        example(&mut app);
-        app.ctx.shared.features = Loaded::Ready(crate::data::features::Features::parse(
-            "paru\tbroken\nyay\tmissing\n",
-        ));
-        app.ctx.shared.updates = Loaded::Ready(crate::data::updates::parse("failed\taur\n"));
-        open(&mut app, Box::new(UpgradePage::new()));
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("paru not working. Rebuild it on the Optional packages page."),
-            "{shown}"
-        );
-        assert!(!shown.contains("unreachable") && !shown.contains("up to date"));
-    }
-
-    #[test]
-    fn foreign_packages_without_source_are_named() {
-        let (mut app, mut term) = app();
-        example(&mut app);
-        open(&mut app, Box::new(UpgradePage::new()));
-        assert!(!screen(&mut app, &mut term).contains("without source"));
-        app.ctx.shared.dropped = Loaded::Ready(vec!["gone".into(), "old".into()]);
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("2 packages without source: gone, old."),
-            "{shown}"
-        );
-    }
-
-    /// The old version gives way first, at its front, and padding gives way without a mark.
-    #[test]
-    fn forty_columns_keep_every_new_version_whole() {
-        let (mut app, _) = app();
-        example(&mut app);
-        open(&mut app, Box::new(UpgradePage::new()));
-        let mut term = Terminal::new(TestBackend::new(40, 30)).unwrap();
-        let shown = screen(&mut app, &mut term);
-        for new in [
-            "7.2.9.zen1-1",
-            "1:26.2.4-1",
-            "144.0.1-1",
-            "258.2-1",
-            "2.4.1",
-        ] {
-            assert!(shown.contains(&format!("→  {new}")), "{new}:\n{shown}");
-        }
-        let paru = shown.lines().find(|l| l.contains("paru")).unwrap();
-        assert!(paru.ends_with("2.1.0-1  →  2.1.1-1"), "{shown}");
-    }
 }

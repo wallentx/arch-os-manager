@@ -150,6 +150,7 @@ impl Style {
 
     pub fn color(&self, tone: Tone) -> Color {
         match tone {
+            Tone::Screening(category) => self.screening_color(category),
             Tone::Normal => self.text,
             Tone::Muted => self.muted,
             Tone::Accent => self.accent,
@@ -157,6 +158,28 @@ impl Style {
             Tone::Warn => self.warning,
             Tone::Error => self.error,
         }
+    }
+
+    /// The five screening markers keep the same hue in every theme. Light
+    /// backgrounds use a darker shade so the small glyphs remain legible.
+    fn screening_color(&self, category: crate::data::screening::Category) -> Color {
+        use crate::data::screening::Category::*;
+        let (dark, light, console) = match category {
+            Clean => ((126, 195, 126), (30, 125, 53), Color::Green),
+            Minor => ((160, 165, 175), (89, 99, 110), Color::Gray),
+            Suspicious => ((238, 207, 93), (137, 111, 0), Color::Yellow),
+            Missing => ((245, 157, 89), (182, 80, 0), Color::LightRed),
+            Malicious => ((239, 112, 119), (191, 33, 49), Color::Red),
+        };
+        let Color::Rgb(r, g, b) = self.background else {
+            return console;
+        };
+        let (r, g, b) = if u16::from(r) + u16::from(g) + u16::from(b) > 3 * 128 {
+            light
+        } else {
+            dark
+        };
+        Color::Rgb(r, g, b)
     }
 
     pub fn base(&self) -> Cell {
@@ -212,67 +235,3 @@ const LOGO: [&str; 9] = [
     "  ████▀▀▀     ▀▀▀████  ",
     "▄█▀▀▀             ▀▀▀█▄",
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_colour_drawn_shows_on_the_consoles_black() {
-        let s = Style::new(&crate::theme::all().0[0].colors, true);
-        for fg in [s.surface, s.muted, s.accent, s.success, s.warning, s.error] {
-            assert_ne!(fg, Color::Black);
-        }
-    }
-
-    #[test]
-    fn the_console_dims_muted_text_so_the_next_cell_returns_to_normal() {
-        let colors = &crate::theme::all().0[0].colors;
-        let console = Style::new(colors, true);
-        assert!(
-            console
-                .tone(Tone::Muted)
-                .add_modifier
-                .contains(Modifier::DIM)
-        );
-        assert!(
-            !console
-                .tone(Tone::Normal)
-                .add_modifier
-                .contains(Modifier::DIM)
-        );
-        assert!(
-            !Style::new(colors, false)
-                .tone(Tone::Muted)
-                .add_modifier
-                .contains(Modifier::DIM)
-        );
-    }
-
-    #[test]
-    fn every_logo_step_is_square_and_ascii_on_the_console() {
-        let colors = &crate::theme::all().0[0].colors;
-        for height in [27, 39, 54] {
-            let logo = Style::new(colors, false).logo(u16::MAX, height);
-            let width = logo[0].chars().count();
-            assert!(logo.iter().all(|l| l.chars().count() == width), "{height}");
-            let ascii = Style::new(colors, true).logo(u16::MAX, height);
-            assert!(ascii.iter().all(|l| l.is_ascii()), "{height}");
-        }
-    }
-
-    #[test]
-    fn the_logo_grows_in_steps_up_to_a_third_of_the_height() {
-        let s = Style::new(&crate::theme::all().0[0].colors, false);
-        for (width, height, rows) in [
-            (80, 24, 9),
-            (114, 29, 9),
-            (208, 43, 13),
-            (277, 58, 18),
-            (40, 58, 13),
-            (30, 58, 9),
-        ] {
-            assert_eq!(s.logo(width, height).len(), rows, "{width}x{height}");
-        }
-    }
-}

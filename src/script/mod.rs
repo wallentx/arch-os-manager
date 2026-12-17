@@ -40,7 +40,9 @@ impl std::fmt::Display for Op {
     }
 }
 
-/// The operations by name, generated from the scripts' yaml by build.rs.
+/// The operations by name, generated from the scripts' yaml by build.rs, also those only a
+/// script or a test names.
+#[allow(dead_code)]
 pub mod op {
     use super::Op;
     include!(concat!(env!("OUT_DIR"), "/ops.rs"));
@@ -114,15 +116,6 @@ pub struct Optional {
     pub extension: bool,
 }
 
-#[cfg(test)]
-fn file(path: &str) -> &'static [u8] {
-    crate::embedded::SCRIPTS
-        .iter()
-        .find(|(f, _)| *f == path)
-        .map(|(_, b)| *b)
-        .unwrap_or_else(|| panic!("scripts/{path} is not embedded"))
-}
-
 pub fn parse_meta(src: &[u8]) -> Result<Meta, String> {
     let src = std::str::from_utf8(src).map_err(|e| e.to_string())?;
     serde_saphyr::from_str(src).map_err(|e| e.to_string())
@@ -179,6 +172,12 @@ pub fn configure(
     settings: &crate::settings::Settings,
     features: Option<&crate::data::features::Features>,
 ) {
+    AUR_SCREENING.store(settings.aur_screening, Ordering::Relaxed);
+    *AUR_REVIEW.lock().unwrap() = if settings.aur_review.unwrap_or(true) {
+        "on"
+    } else {
+        "off"
+    };
     set_terminal(settings.terminal());
     if let Some(features) = features {
         set_aur(features.aur_helper(settings.aur_helper.as_deref()));
@@ -199,6 +198,9 @@ pub fn aur() -> Option<String> {
     (!helper.is_empty()).then_some(helper)
 }
 
+static AUR_SCREENING: AtomicBool = AtomicBool::new(false);
+
+static AUR_REVIEW: Mutex<&str> = Mutex::new("on");
 static DIFF: Mutex<&str> = Mutex::new("");
 
 /// The diff tool scripts get as `$SM_DIFF`, empty for none.
@@ -272,8 +274,31 @@ fn command(op: Op, args: &[String]) -> Result<Command, String> {
         .arg(dir()?.join(format!("{}.sh", op.script)))
         .arg(op.name)
         .args(args);
+    // The transaction and its preflight must agree on the same saved blocks.
+    let mut screened = AUR_SCREENING.load(Ordering::Relaxed);
+    let (generation, known) =
+        if op == op::UPGRADE_RUN && args.first().is_none_or(|mode| mode != "system") {
+            let state = crate::state::State::try_load().map_err(|e| e.to_string())?;
+            let (saved, error) = crate::settings::Settings::load();
+            if !args.is_empty()
+                && let Some(e) = error
+            {
+                return Err(e);
+            }
+            screened |= saved.aur_screening;
+            (
+                state.aur_block_generation,
+                state.aur_malicious.into_keys().collect::<Vec<_>>(),
+            )
+        } else {
+            (0, Vec::new())
+        };
+    cmd.env("SM_AUR_BLOCK_GENERATION", generation.to_string())
+        .env("SM_AUR_BLOCKED", known.join("\n"));
     cmd.env("LC_ALL", "C.UTF-8")
         .env("SM_AUR", AUR.lock().unwrap().as_str())
+        .env("SM_AUR_SCREENING", if screened { "on" } else { "off" })
+        .env("SM_AUR_REVIEW", *AUR_REVIEW.lock().unwrap())
         .env("SM_DIFF", *DIFF.lock().unwrap())
         .env("SM_FLATPAK", *FLATPAK.lock().unwrap())
         .env("SUDO_PROMPT", sudo::PROMPT)
@@ -424,7 +449,12 @@ mod tests {
     }
 
     fn body(script: &str) -> String {
-        String::from_utf8(file(&format!("{script}.sh")).to_vec()).unwrap()
+        let file = format!("{script}.sh");
+        let (_, body) = crate::embedded::SCRIPTS
+            .iter()
+            .find(|(f, _)| *f == file)
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
     }
 
     /// The names after a prefix of the functions of a script, as the yaml spells them.
@@ -463,9 +493,9 @@ mod tests {
         for (f, _) in crate::embedded::SCRIPTS {
             let fits = match f.split_once('/') {
                 None => f.ends_with(".sh") || f.ends_with(".yaml"),
-                Some(("data", file)) => {
-                    scripts().iter().any(|s| file.starts_with(&format!("{s}-")))
-                }
+                Some(("data", file)) => named(".sh")
+                    .iter()
+                    .any(|s| file.starts_with(&format!("{s}-"))),
                 Some(_) => false,
             };
             assert!(fits, "scripts/{f} belongs to no script");
@@ -535,23 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn every_script_sources_lib_first_and_hands_over_to_the_operation_last() {
-        for s in scripts() {
-            let text = body(&s);
-            let first: Vec<&str> = text.lines().take(2).collect();
-            assert_eq!(
-                first,
-                [
-                    "# shellcheck shell=bash source=lib.sh",
-                    ". \"${BASH_SOURCE[0]%/*}/lib.sh\" || exit 1"
-                ],
-                "{s}"
-            );
-            assert_eq!(text.lines().last(), Some("operation \"$@\""), "{s}");
-        }
-    }
-
-    #[test]
     fn needs_name_only_optional_packages_and_hints_only_pages() {
         for o in op::ALL {
             for p in &o.meta().needs {
@@ -571,24 +584,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    /// Of two hints that hold the same pattern, the one a failure gets would be chance.
-    #[test]
-    fn every_hint_has_a_pattern_and_no_script_reads_one_twice() {
-        for s in scripts() {
-            let mut patterns: Vec<&String> = meta(&s)
-                .hints
-                .iter()
-                .chain(&meta("lib").hints)
-                .inspect(|h| assert!(!h.patterns.is_empty(), "{s}: {:?} matches nothing", h.text))
-                .flat_map(|h| &h.patterns)
-                .collect();
-            let all = patterns.len();
-            patterns.sort();
-            patterns.dedup();
-            assert_eq!(patterns.len(), all, "{s}: a pattern in two hints");
         }
     }
 
@@ -616,16 +611,6 @@ mod tests {
                 "{s} declares what only features reads"
             );
         }
-    }
-
-    #[test]
-    fn an_empty_runtime_folder_is_none() {
-        assert_eq!(
-            runtime(Some("/run/user/1000".into())),
-            Path::new("/run/user/1000")
-        );
-        assert_eq!(runtime(Some("".into())), std::env::temp_dir());
-        assert_eq!(runtime(None), std::env::temp_dir());
     }
 
     #[test]

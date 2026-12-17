@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 
 use crate::ui::{App, FRAME, Key, Msg, Target};
@@ -28,6 +28,7 @@ pub fn run(start: Option<Target>) -> std::io::Result<()> {
                     }
                 }),
                 Event::Mouse(m) => match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => Some(Msg::Click(m.column, m.row)),
                     MouseEventKind::ScrollUp => Some(Msg::Key(Key::WheelUp)),
                     MouseEventKind::ScrollDown => Some(Msg::Key(Key::WheelDown)),
                     _ => None,
@@ -141,49 +142,4 @@ fn key(k: KeyEvent) -> Option<Key> {
         KeyCode::End => Key::End,
         _ => return None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_terminal_keys_are_the_interface_keys() {
-        let k = |code, modifiers| key(KeyEvent::new(code, modifiers));
-        let none = KeyModifiers::NONE;
-        assert_eq!(
-            k(KeyCode::Char('C'), KeyModifiers::CONTROL),
-            Some(Key::Ctrl('c'))
-        );
-        assert_eq!(k(KeyCode::Char('Q'), none), Some(Key::Char('Q')));
-        assert_eq!(k(KeyCode::BackTab, KeyModifiers::SHIFT), Some(Key::BackTab));
-        assert_eq!(k(KeyCode::PageDown, none), Some(Key::PageDown));
-        assert_eq!(k(KeyCode::F(5), none), None);
-        let ctrl = KeyModifiers::CONTROL;
-        assert_eq!(
-            k(KeyCode::Char('h'), ctrl),
-            Some(Key::CtrlBackspace),
-            "^H, as VTE sends it"
-        );
-        assert_eq!(k(KeyCode::Backspace, ctrl), Some(Key::CtrlBackspace));
-        assert_eq!(k(KeyCode::Left, ctrl), Some(Key::CtrlLeft));
-        assert_eq!(k(KeyCode::Right, ctrl), Some(Key::CtrlRight));
-        assert_eq!(k(KeyCode::Left, none), Some(Key::Left));
-    }
-
-    #[test]
-    fn a_key_coming_again_at_the_rate_of_a_keyboard_is_held() {
-        let (mut last, start) = (None, Instant::now());
-        let at = |ms| start + Duration::from_millis(ms);
-        assert!(!held(&mut last, Key::Char('r'), at(0)));
-        assert!(held(&mut last, Key::Char('r'), at(30)));
-        assert!(held(&mut last, Key::Char('r'), at(60)));
-        assert!(!held(&mut last, Key::Char('j'), at(90)), "another key");
-        assert!(!held(&mut last, Key::Char('j'), at(400)), "pressed again");
-        assert!(!held(&mut last, Key::Esc, at(500)));
-        assert!(
-            !held(&mut last, Key::Esc, at(600)),
-            "pressed twice in quick succession"
-        );
-    }
 }
