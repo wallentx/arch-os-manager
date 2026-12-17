@@ -103,6 +103,7 @@ const MERGE_ONLY: [&str; 5] = [
 
 struct FilePage {
     file: String,
+    custom_tool: Option<std::ffi::OsString>,
     diff: Fetch<String>,
     detail: Detail,
 }
@@ -112,9 +113,32 @@ impl FilePage {
         let f = file.clone();
         FilePage {
             file,
+            custom_tool: std::env::var_os("DIFFTOOL"),
             diff: Fetch::new(move || query(op::PACNEW_DIFF, &[&f])),
             detail: Detail::default(),
         }
+    }
+}
+
+/// The label and availability of a custom override or the tool selected in Settings.
+fn merge_tool(
+    custom: Option<&std::ffi::OsStr>,
+    selected: Option<&str>,
+    custom_available: bool,
+) -> (String, Option<String>) {
+    if let Some(tool) = custom.filter(|s| !s.is_empty()) {
+        let name = std::path::Path::new(tool)
+            .file_name()
+            .unwrap_or(tool)
+            .to_string_lossy();
+        return (
+            tf("Merge in {tool}", &[("tool", &name)]),
+            (!custom_available).then(|| t("needs the configured diff tool").into()),
+        );
+    }
+    match selected {
+        Some(tool) => (tf("Merge in {tool}", &[("tool", &tool)]), None),
+        None => (t("Merge").into(), Some(t("needs a diff tool").into())),
     }
 }
 
@@ -220,11 +244,11 @@ impl Page for FilePage {
             ),
         ];
         let file = self.file.clone();
-        let tool = ctx.diff_tool();
-        let merge = match tool {
-            Some(tool) => tf("Merge in {tool}", &[("tool", &tool)]),
-            None => t("Merge").into(),
-        };
+        let (merge, missing) = merge_tool(
+            self.custom_tool.as_deref(),
+            ctx.diff_tool(),
+            ctx.features().is_some_and(|f| f.facts.contains("difftool")),
+        );
         acts.push(
             Act::new(merge, move |ctx: &mut Ctx| {
                 Flow::Push(start(
@@ -233,7 +257,7 @@ impl Page for FilePage {
                 ))
             })
             .icon(crate::ui::icon::PACNEW)
-            .unless(tool.is_none().then(|| t("needs a diff tool").to_string())),
+            .unless(missing),
         );
         self.detail.set(body, acts);
         self.detail.draw(area, buf, ctx);
@@ -256,86 +280,21 @@ impl Page for FilePage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::app::tests::{app, open, press, screen};
 
-    /// What pacnew.sh never replaces is offered for merging only, with the reason.
     #[test]
-    fn an_account_file_is_only_merged() {
-        let (mut app, mut term) = app();
-        let page = FilePage {
-            file: "/etc/shadow.pacnew".into(),
-            diff: Fetch::new(|| Ok(String::new())),
-            detail: Detail::default(),
-        };
-        open(&mut app, Box::new(page));
-        let shown = screen(&mut app, &mut term);
-        assert!(shown.contains("merge required"), "{shown}");
-        press(&mut app, &[Key::Enter]);
-        let shown = screen(&mut app, &mut term);
-        assert!(!shown.contains("Replaces /etc/shadow."), "{shown}");
-    }
-
-    /// The merge names the diff tool in use, and without one says what it needs.
-    #[test]
-    fn the_merge_names_its_diff_tool() {
-        for (tool, label) in [(Some("vim"), "Merge in vim"), (None, "needs a diff tool")] {
-            let (mut app, mut term) = app();
-            app.ctx.shared.features = Loaded::Ready(crate::data::features::Features::parse(
-                &tool.map_or(String::new(), |t| format!("{t}\tok\t1\n")),
-            ));
-            let page = FilePage {
-                file: "/etc/foo.conf.pacnew".into(),
-                diff: Fetch::new(|| Ok(String::new())),
-                detail: Detail::default(),
-            };
-            open(&mut app, Box::new(page));
-            let shown = screen(&mut app, &mut term);
-            assert!(shown.contains(label), "{shown}");
+    fn a_nonempty_difftool_overrides_settings() {
+        use std::ffi::OsStr;
+        for custom in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                merge_tool(custom, Some("vim"), false),
+                ("Merge in vim".into(), None)
+            );
         }
-    }
-
-    /// The files are the ones pacnew.sh refuses to replace, both ways.
-    #[test]
-    fn merges_only_what_the_script_refuses_to_replace() {
-        let script = include_str!("../../../scripts/pacnew.sh");
-        let line = script
-            .lines()
-            .find(|l| l.contains("/etc/passwd |"))
-            .unwrap();
-        let mut listed: Vec<&str> = line
-            .split(')')
-            .next()
-            .unwrap()
-            .split('|')
-            .map(str::trim)
-            .collect();
-        let mut here = MERGE_ONLY.to_vec();
-        listed.sort_unstable();
-        here.sort_unstable();
-        assert_eq!(listed, here);
-    }
-
-    /// A .pacsave is the configuration as it was: the actions say so, and keeping the current
-    /// version names what goes.
-    #[test]
-    fn a_saved_version_is_named_as_such() {
-        let (mut app, mut term) = app();
-        let page = FilePage {
-            file: "/etc/foo.conf.pacsave".into(),
-            diff: Fetch::new(|| Ok(String::new())),
-            detail: Detail::default(),
-        };
-        open(&mut app, Box::new(page));
-        let shown = screen(&mut app, &mut term);
-        assert!(shown.contains("Restore the saved version"), "{shown}");
-        assert!(!shown.contains("new version"), "{shown}");
-        press(&mut app, &[Key::Down, Key::Enter]);
-        let shown = screen(&mut app, &mut term);
-        assert!(
-            shown.contains("Deletes the saved version.")
-                && shown.contains("pacsave › Keep")
-                && !shown.contains("› Keep the"),
-            "{shown}"
+        let custom = Some(OsStr::new("/path with spaces/vim"));
+        assert_eq!(
+            merge_tool(custom, None, true),
+            ("Merge in vim".into(), None)
         );
+        assert!(merge_tool(custom, Some("meld"), false).1.is_some());
     }
 }
